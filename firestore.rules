@@ -1,0 +1,206 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function own(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+    function studentPath(uid) {
+      return /databases/$(database)/documents/students/$(uid);
+    }
+    function feeStudentPath(uid) {
+      return /databases/$(database)/documents/feeStudents/$(uid);
+    }
+    function retiredPath(uid) {
+      return /databases/$(database)/documents/retiredStudents/$(uid);
+    }
+    function hasRole(role) {
+      return signedIn() && exists(userPath(request.auth.uid))
+        && get(userPath(request.auth.uid)).data.role == role;
+    }
+    function superAdmin() {
+      return hasRole('super_admin');
+    }
+    function teacher() {
+      return hasRole('teacher');
+    }
+    function finance() {
+      return hasRole('finance');
+    }
+    function activeEnrollment(uid) {
+      return exists(studentPath(uid))
+        && get(studentPath(uid)).data.status in ['active', 'suspended'];
+    }
+    function studentOwner(uid) {
+      return own(uid) && activeEnrollment(uid);
+    }
+    function validUid(uid) {
+      return uid is string && uid.matches('^[A-Za-z0-9_-]{1,128}$');
+    }
+    function exact(data, fields) {
+      return data.keys().hasAll(fields) && data.keys().hasOnly(fields);
+    }
+    function text(data, max) {
+      return data is string && data.size() <= max && data.matches('.*\\S.*');
+    }
+    function slug(data) {
+      return data is string && data.matches('^[a-z0-9-]{1,30}$');
+    }
+    function validEmail(value) {
+      return value is string && value.size() <= 254
+        && value.matches('^[^@\\s]+@[^@\\s]+[.][^@\\s]+$');
+    }
+    function optionalEmail(data) {
+      return !('email' in data) || validEmail(data.email);
+    }
+    function validEmployee(data) {
+      return data.keys().hasAll(['name', 'role'])
+        && data.keys().hasOnly(['name', 'role', 'email'])
+        && text(data.name, 80) && data.role in ['teacher', 'finance'] && optionalEmail(data);
+    }
+    function validStudent(data) {
+      return data.keys().hasAll(['name', 'grade', 'status'])
+        && data.keys().hasOnly(['name', 'grade', 'status', 'email'])
+        && text(data.name, 80) && text(data.grade, 30)
+        && data.status in ['active', 'suspended', 'struck_off'] && optionalEmail(data);
+    }
+    function projectionMatches(projection, student) {
+      return exact(projection, ['name', 'grade', 'status'])
+        && projection.name == student.name && projection.grade == student.grade
+        && projection.status == student.status;
+    }
+    function hasFeeProjection(uid, student) {
+      return existsAfter(feeStudentPath(uid))
+        && projectionMatches(getAfter(feeStudentPath(uid)).data, student);
+    }
+    function canWriteRecord(uid, departmentAllowed) {
+      return existsAfter(studentPath(uid)) && (superAdmin()
+        || (departmentAllowed && getAfter(studentPath(uid)).data.status == 'active'));
+    }
+    function calendarDate(value) {
+      return value is string
+        && value.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')
+        && validCalendarParts(value.split('-'));
+    }
+    function validCalendarParts(parts) {
+      let year = int(parts[0]);
+      let month = int(parts[1]);
+      let day = int(parts[2]);
+      let leapYear = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+      let lastDay = month == 2 ? (leapYear ? 29 : 28)
+        : (month in [4, 6, 9, 11] ? 30 : 31);
+      return year > 0 && day <= lastDay;
+    }
+    function validAttendance(id, data) {
+      return exact(data, ['studentId', 'date', 'state']) && validUid(data.studentId)
+        && calendarDate(data.date)
+        && id == data.studentId + '_' + data.date
+        && data.state in ['present', 'absent', 'late'];
+    }
+    function validMark(id, data) {
+      return exact(data, ['studentId', 'exam', 'subject', 'score', 'total'])
+        && validUid(data.studentId) && slug(data.exam) && slug(data.subject)
+        && id == data.studentId + '_' + data.exam + '_' + data.subject
+        && data.total is int && data.total >= 1 && data.total <= 1000
+        && data.score is int && data.score >= 0 && data.score <= data.total;
+    }
+    function validFee(id, data) {
+      return exact(data, ['studentId', 'month', 'amount', 'paid']) && validUid(data.studentId)
+        && data.month is string && data.month.matches('^[0-9]{4}-(0[1-9]|1[0-2])$')
+        && int(data.month.split('-')[0]) > 0 && id == data.studentId + '_' + data.month
+        && data.amount is int && data.amount >= 1 && data.amount <= 10000000
+        && data.paid is int && data.paid >= 0 && data.paid <= data.amount;
+    }
+
+    match /users/{uid} {
+      allow get: if own(uid) || superAdmin();
+      allow list: if superAdmin();
+      allow create: if superAdmin() && validUid(uid) && validEmployee(request.resource.data)
+        && !existsAfter(studentPath(uid)) && !existsAfter(retiredPath(uid));
+      allow update: if superAdmin() && !own(uid) && resource.data.role in ['teacher', 'finance']
+        && validEmployee(request.resource.data)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email']);
+      allow delete: if superAdmin() && !own(uid) && resource.data.role in ['teacher', 'finance'];
+    }
+
+    match /students/{uid} {
+      allow get: if own(uid) || teacher() || superAdmin();
+      allow list: if teacher() || superAdmin();
+      allow create: if superAdmin() && validUid(uid) && validStudent(request.resource.data)
+        && request.resource.data.status == 'active'
+        && hasFeeProjection(uid, request.resource.data)
+        && !existsAfter(userPath(uid)) && !existsAfter(retiredPath(uid));
+      allow update: if validStudent(request.resource.data)
+        && hasFeeProjection(uid, request.resource.data)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email'])
+        && (superAdmin()
+        || (teacher() && resource.data.status == 'active'
+          && request.resource.data.status == 'suspended'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])));
+      allow delete: if superAdmin() && resource.data.status == 'struck_off'
+        && existsAfter(retiredPath(uid)) && !existsAfter(feeStudentPath(uid));
+    }
+
+    match /feeStudents/{uid} {
+      allow read: if superAdmin() || finance();
+      allow create, update: if (superAdmin() || teacher()) && validUid(uid)
+        && existsAfter(studentPath(uid))
+        && projectionMatches(request.resource.data, getAfter(studentPath(uid)).data);
+      allow delete: if superAdmin() && !existsAfter(studentPath(uid))
+        && existsAfter(retiredPath(uid));
+    }
+
+    match /retiredStudents/{uid} {
+      allow create: if superAdmin()
+        && exact(request.resource.data, ['retiredAt'])
+        && request.resource.data.retiredAt == request.time
+        && get(studentPath(uid)).data.status == 'struck_off'
+        && !existsAfter(studentPath(uid)) && !existsAfter(userPath(uid));
+    }
+
+    match /attendance/{id} {
+      allow read: if superAdmin() || teacher() || studentOwner(resource.data.studentId);
+      allow create, update: if validAttendance(id, request.resource.data)
+        && canWriteRecord(request.resource.data.studentId, teacher());
+      allow delete: if superAdmin();
+    }
+
+    match /marks/{id} {
+      allow read: if superAdmin() || teacher() || studentOwner(resource.data.studentId);
+      allow create, update: if validMark(id, request.resource.data)
+        && canWriteRecord(request.resource.data.studentId, teacher());
+      allow delete: if superAdmin();
+    }
+
+    match /fees/{id} {
+      allow read: if superAdmin() || finance() || studentOwner(resource.data.studentId);
+      allow create, update: if validFee(id, request.resource.data)
+        && canWriteRecord(request.resource.data.studentId, finance());
+      allow delete: if superAdmin();
+    }
+
+    match /removalRequests/{id} {
+      allow read: if superAdmin() || (teacher() && own(resource.data.createdBy));
+      allow create: if teacher()
+        && exact(request.resource.data, ['studentId', 'createdBy', 'reason', 'status', 'createdAt'])
+        && validUid(request.resource.data.studentId) && activeEnrollment(request.resource.data.studentId)
+        && own(request.resource.data.createdBy) && text(request.resource.data.reason, 300)
+        && request.resource.data.status == 'pending' && request.resource.data.createdAt == request.time;
+      allow update: if superAdmin() && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['approved', 'rejected']
+        && (request.resource.data.status == 'rejected'
+          || getAfter(studentPath(resource.data.studentId)).data.status == 'struck_off');
+      allow delete: if superAdmin();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
